@@ -1,0 +1,9 @@
+groq
+python-dotenv
+scikit-learn
+piper-tts
+pypdf
+pygame
+speechrecognition
+numpy
+sounddevice
