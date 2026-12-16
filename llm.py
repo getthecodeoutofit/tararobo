@@ -36,48 +36,9 @@ CONVERSATION BEHAVIORS (what this file guarantees):
    the knowledge base (see EXACT-FACTS RULE below) - only the sentences
    around them are spoken naturally.
 
-Changes in this version:
-- No more hardcoded fallback strings for general "don't know" answers -
-  those are still generated live by the LLM (told explicitly not to
-  invent facts), so nothing sounds canned/repeated.
-- Prompt explicitly forbids copying/listing source sentences - the model
-  is told to explain facts in its own casual spoken words instead of
-  summarizing chunk-by-chunk.
-- Explicit, hard-line off-topic + unclear-question rules in SYSTEM_PROMPT.
-- is_more_detail_request() + handle_more_detail() for behavior 5.
-- Conversation memory: pass the same `history` list across turns in one
-  visitor's conversation so follow-up questions, "repeat that", and
-  "tell me more" all work.
-- Retrieval query for follow-ups includes the previous question so short
-  follow-ups ("what about weekends?") still match well against TF-IDF.
-- Timing prints (debug=True) around retrieval + the Groq call, so you can
-  see exactly where latency is going.
-- EXACT-FACTS RULE. The old "never copy source wording" instruction
-  was unsafe for things like phone numbers and room names - a model
-  "paraphrasing" 04716134246 or "Rosemary" in its own words is exactly
-  how you get a wrong emergency number or wrong room name read out loud
-  to a visitor. Numbers, room/floor names and codes are now explicitly
-  carved out as things that must be repeated verbatim from the knowledge
-  context; only the surrounding sentence phrasing should be natural.
-- NAVIGATION/LOCATION GUIDANCE. Added explicit instruction for
-  "where is X" / "how do I get to X" style questions, so the model gives
-  short spoken directions (floor, nearby landmarks, washrooms, fire
-  exits) instead of just naming the room in isolation.
-- NEW: EMPTY-ANSWER GUARD. openai/gpt-oss-20b is a reasoning model - it
-  spends part of its token budget on internal chain-of-thought before
-  writing the final answer. On garbled/repeated input (e.g. STT echoing
-  "cafeteria cafeteria cafeteria") it could burn the whole max_tokens
-  budget on reasoning and return "" / None, which previously got handed
-  straight to TTS and crashed the audio pipeline (wave.Error: # channels
-  not specified) because Piper synthesizes zero frames for empty text.
-  Now: max_tokens raised, reasoning_effort set to "low" to leave more
-  headroom for the actual answer, and both ask_llm() and
-  handle_more_detail() strip the response and fall back to a spoken
-  "please repeat that" line if the model still returns nothing usable.
-- NEW: repeated-word collapsing on the incoming question (e.g. "cafeteria
-  cafeteria cafeteria" -> "cafeteria") before retrieval/LLM, since noisy
-  STT duplication was the actual trigger for the empty-answer case above
-  and it also pollutes TF-IDF retrieval scoring.
+For speech, ask_llm can deliver complete sentences while Groq generates
+the rest. Without a callback it still returns one complete answer. Only
+completed turns go into the caller's per-visitor history.
 """
 
 import os
@@ -90,7 +51,7 @@ from rag_utils import retrieve
 
 load_dotenv()
 
-client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+client = Groq(timeout=12.0, max_retries=0, api_key=os.getenv("GROQ_API_KEY"))
 
 # Spoken fallback used any time the model returns an empty/None answer
 # (e.g. a reasoning model burning its whole token budget on internal
@@ -434,10 +395,10 @@ def retrieve_context(question, history=None, debug=False, k=None):
     if debug:
         print(f"[llm debug] retrieval query -> {query!r}")
 
-    t0 = time.time()
+    t0 = time.monotonic()
     results = retrieve(query, k=k, debug=debug) if k else retrieve(query, debug=debug)
     if debug:
-        print(f"[llm debug] retrieval took {time.time() - t0:.2f}s, "
+        print(f"[llm debug] retrieval took {time.monotonic() - t0:.2f}s, "
               f"{len(results)} chunk(s) matched")
 
     if not results:
@@ -445,12 +406,91 @@ def retrieve_context(question, history=None, debug=False, k=None):
     return "\n\n".join(chunk for chunk, source, score in results)
 
 
-def handle_more_detail(history, debug=False):
+# Wait for whitespace after punctuation so fragments like "3." + "30"
+# and partial email addresses stay together even across network chunks.
+_SPEECH_BREAK = _re.compile(r"""(?:[.!?]+["'”’)]*|,)(?=\s)""")
+_ABBREVIATION = _re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|No|Ext|e\.g|i\.e|[A-Z])\.$", _re.I)
+
+
+def _deliver(answer, on_sentence, active):
+    """Local replies (including repeats) are one audio cache lookup."""
+    if active is not None and not active():
+        return ""
+    if on_sentence is not None:
+        on_sentence(answer)
+    return answer if active is None or active() else ""
+
+
+def _stream_answer(response, on_sentence, active):
+    parts = []
+    pending = ""
+    first = True
+    try:
+        for event in response:
+            if active is not None and not active():
+                return ""
+            if not event.choices:
+                continue
+            text = event.choices[0].delta.content
+            if not text:
+                continue  # e.g. reasoning-only events
+            parts.append(text)
+            pending += text
+            offset = 0
+            for match in _SPEECH_BREAK.finditer(pending):
+                sentence = pending[offset:match.end()].strip()
+                if match.group() == ",":
+                    # Start a longer answer at a natural pause. Only split
+                    # after a complete word, never after digits or initials.
+                    if not first or len(sentence.split()) < 6 or not sentence[-3:-1].isalpha():
+                        continue
+                elif _ABBREVIATION.search(sentence):
+                    continue
+                if not _deliver(sentence, on_sentence, active):
+                    return ""
+                first = False
+                offset = match.end()
+            pending = pending[offset:]
+    finally:
+        response.close()
+
+    answer = "".join(parts).strip()
+    if not answer:
+        return _deliver(FALLBACK_NO_ANSWER, on_sentence, active)
+    if pending.strip() and not _deliver(pending.strip(), on_sentence, active):
+        return ""
+    return answer if active is None or active() else ""
+
+
+def _generate(messages, max_tokens, debug, on_sentence, active):
+    if active is not None and not active():
+        return ""
+    started = time.monotonic()
+    response = client.chat.completions.create(
+        model="openai/gpt-oss-20b",
+        messages=messages,
+        temperature=0.5,
+        max_tokens=max_tokens,
+        reasoning_effort="low",
+        stream=on_sentence is not None,
+    )
+    if on_sentence is not None:
+        answer = _stream_answer(response, on_sentence, active)
+    else:
+        content = (response.choices[0].message.content or "").strip()
+        answer = _deliver(content or FALLBACK_NO_ANSWER, None, active)
+    if debug:
+        print(f"[llm debug] Groq call took {time.monotonic() - started:.2f}s")
+    return answer
+
+
+def handle_more_detail(history, debug=False, *, on_sentence=None, active=None):
     """Re-answers the PREVIOUS question with wider retrieval (more chunks
     allowed through) and a system prompt that explicitly permits a longer,
     deeper answer."""
     if not history:
-        return "Sure - what would you like me to go into more detail about?"
+        return _deliver("Sure - what would you like me to go into more detail about?",
+                        on_sentence, active)
 
     last_question = history[-1]["question"]
     if debug:
@@ -488,37 +528,22 @@ Facts:
         {"role": "user", "content": last_question},
     ]
 
-    t_llm = time.time()
-    response = client.chat.completions.create(
-        model="openai/gpt-oss-20b",
-        messages=messages,
-        temperature=0.5,
-        max_tokens=350,          # was 220 - leave headroom for reasoning tokens
-        reasoning_effort="low",  # keep the model from over-thinking a simple FAQ answer
-    )
-    if debug:
-        print(f"[llm debug] detail Groq call took {time.time() - t_llm:.2f}s")
-
-    answer = (response.choices[0].message.content or "").strip()
-    if not answer:
-        if debug:
-            print("[llm debug] detail Groq call returned empty content -> using fallback")
-        answer = FALLBACK_NO_ANSWER
-
-    return answer
+    return _generate(messages, 350, debug, on_sentence, active)
 
 
-def ask_llm(question, history=None, debug=False):
+def ask_llm(question, history=None, debug=False, *, on_sentence=None, active=None):
+    """Answer a question, appending one completed turn to this visitor's history.
+
+    on_sentence is called synchronously with each complete speech segment.
+    Queue the text for playback so the next tokens can arrive immediately.
+    If active() becomes false, stop streaming and return "" without storing a turn.
     """
-    history: list of {"question": ..., "answer": ...} dicts, most recent
-    last. Pass the SAME list across turns in one visitor's conversation
-    (create it fresh only when a new visitor starts) so memory, "repeat
-    that", and "tell me more" all work correctly.
-    """
+    if active is not None and not active():
+        return ""
     if history is None:
         history = []
 
-    t_start = time.time()
+    t_start = time.monotonic()
 
     # Clean up noisy STT duplication ("cafeteria cafeteria cafeteria")
     # before it ever reaches retrieval or the LLM - this both avoids
@@ -539,17 +564,20 @@ def ask_llm(question, history=None, debug=False):
         if history:
             if debug:
                 print("[llm debug] repeat request detected -> replaying last answer")
-            return history[-1]["answer"]
-        return "I haven't said anything yet, what would you like to know?"
+            return _deliver(history[-1]["answer"], on_sentence, active)
+        return _deliver("I haven't said anything yet, what would you like to know?",
+                        on_sentence, active)
 
     # "tell me more" / "in detail" - re-answers the PREVIOUS question with
     # wider retrieval and permission to go longer.
     if is_more_detail_request(question):
-        answer = handle_more_detail(history, debug=debug)
-        history.append({"question": question, "answer": answer})
+        answer = handle_more_detail(history, debug=debug, on_sentence=on_sentence,
+                                    active=active)
+        if answer:
+            history.append({"question": question, "answer": answer})
         if debug:
             print(f"[llm debug] TOTAL ask_llm time (more-detail) -> "
-                  f"{time.time() - t_start:.2f}s")
+                  f"{time.monotonic() - t_start:.2f}s")
         return answer
 
     context = retrieve_context(question, history=history, debug=debug)
@@ -587,39 +615,13 @@ Facts:
         messages.append({"role": "assistant", "content": turn["answer"]})
     messages.append({"role": "user", "content": question})
 
-    t_llm = time.time()
-    response = client.chat.completions.create(
-        model="openai/gpt-oss-20b",
-        messages=messages,
-        temperature=0.5,
-        max_tokens=200,          # was 100 - openai/gpt-oss-20b is a reasoning
-                                  # model and spends part of its budget on
-                                  # internal chain-of-thought; 100 was tight
-                                  # enough that garbled/ambiguous questions
-                                  # could get cut off before any final
-                                  # content was written, returning "".
-        reasoning_effort="low",  # this is a short constrained FAQ task, not
-                                  # open-ended reasoning - keep the model from
-                                  # over-thinking and burning its own budget
-    )
-    if debug:
-        print(f"[llm debug] Groq call took {time.time() - t_llm:.2f}s")
-
-    answer = (response.choices[0].message.content or "").strip()
-    if not answer:
-        # Defensive fallback: never let an empty string reach TTS. Piper
-        # synthesizes zero audio frames for "", which previously crashed
-        # the speak_live() producer thread with
-        # wave.Error: '# channels not specified'.
-        if debug:
-            print("[llm debug] Groq call returned empty content -> using fallback")
-        answer = FALLBACK_NO_ANSWER
-
-    history.append({"question": question, "answer": answer})
+    answer = _generate(messages, 200, debug, on_sentence, active)
+    if answer:
+        history.append({"question": question, "answer": answer})
 
     if debug:
         print(f"[llm debug] history length after append -> {len(history)}")
-        print(f"[llm debug] TOTAL ask_llm time -> {time.time() - t_start:.2f}s")
+        print(f"[llm debug] TOTAL ask_llm time -> {time.monotonic() - t_start:.2f}s")
 
     return answer
 

@@ -5,3 +5,6 @@ __pycache__/
 venv*/
 knowledge/
 *.wav
+logitech_*.mp4
+voices/
+models/yolov8n-face.onnx

@@ -1264,6 +1264,18 @@
 #     main()
 import os
 import sys
+
+# The installed tara.service starts this file. Hand off before importing
+# hardware drivers so only the current kiosk opens the camera, LCD and audio.
+if __name__ == "__main__" and sys.platform == "linux":
+    from pathlib import Path
+
+    groups = Path("/proc/self/cgroup").read_text().splitlines()
+    if any(group.endswith("/tara.service") for group in groups):
+        player = Path(__file__).resolve().with_name("display.py")
+        print("[tara.service] Starting the LCD, Logitech detector and AUX assistant.", flush=True)
+        os.execv(sys.executable, [sys.executable, "-u", str(player)])
+
 import time
 import threading
 import queue

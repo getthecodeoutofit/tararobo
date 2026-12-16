@@ -38,9 +38,10 @@ import wave
 import threading
 import queue
 
-import pygame
+import json
+import onnxruntime as ort
 from piper import PiperVoice
-from piper.config import SynthesisConfig
+from piper.config import SynthesisConfig, PiperConfig
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 VOICES_DIR = os.path.join(BASE_DIR, "voices")
@@ -55,7 +56,19 @@ if not os.path.exists(DEFAULT_VOICE_PATH):
 
 print(f"[tts] Using voice file: {DEFAULT_VOICE_PATH}")
 print("[tts] Loading Piper voice model (one-time)...")
-_voice = PiperVoice.load(DEFAULT_VOICE_PATH)
+# Share the Pi's four cores with OpenCV. Idle ONNX threads should sleep.
+_options = ort.SessionOptions()
+_options.intra_op_num_threads = 2
+_options.inter_op_num_threads = 1
+_options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+with open(DEFAULT_VOICE_PATH + ".json", encoding="utf-8") as config_file:
+    _voice = PiperVoice(
+        config=PiperConfig.from_dict(json.load(config_file)),
+        session=ort.InferenceSession(DEFAULT_VOICE_PATH, sess_options=_options,
+                                     providers=["CPUExecutionProvider"]),
+    )
+_voice_lock = threading.Lock()
+
 print("[tts] Voice model loaded.")
 
 _SAMPLE_RATE = _voice.config.sample_rate
@@ -108,7 +121,22 @@ def _synthesize_sentence(text, rate=165):
     finally:
         wav_file.close()
     buf.seek(0)
+    import pygame
     return pygame.mixer.Sound(buf)
+
+
+def pcm_sentences(text, active, rate=165):
+    """Yield signed mono PCM as soon as each sentence is synthesized."""
+    chunks = iter(_voice.synthesize(text, _make_syn_config(rate)))
+    while active():
+        # Do not hold the shared model lock while audio is being played.
+        with _voice_lock:
+            if not active():
+                return
+            chunk = next(chunks, None)
+        if chunk is None or not active():
+            return
+        yield chunk.audio_int16_bytes
 
 
 def speak_to_file(text, out_file, voice=None, rate=165):
@@ -135,6 +163,7 @@ def speak_live(text, voice=None, rate=165):
         print("[tts] speak_live() called with empty text - nothing to speak.")
         return
 
+    import pygame
     if not pygame.mixer.get_init():
         pygame.mixer.init(frequency=_SAMPLE_RATE)
 
@@ -180,6 +209,7 @@ def list_voices():
 
 
 if __name__ == "__main__":
+    import pygame
     import time
     list_voices()
     print("\nTesting energetic streaming speak_live...")

@@ -279,7 +279,7 @@
 #     if len(faces) > 0:
 #         return True
 
-#     # HOG is heavier, only fall back to it if no face was found (e.g.
+#    # HOG is heavier, only fall back to it if no face was found (e.g.
 #     # visitor standing farther back / face angled away).
 #     small = cv2.resize(frame, (FRAME_WIDTH // 2, FRAME_HEIGHT // 2))
 #     boxes, weights = _hog.detectMultiScale(small, winStride=(8, 8))
@@ -380,6 +380,19 @@ _face_cascade = cv2.CascadeClassifier(
     cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
 )
 
+# The alternative frontal cascade has a 20-pixel base window. Preserve the
+# camera's native pixels so a distant face is not lost during downsampling.
+_range_cascade = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml"
+)
+
+
+def visitor_faces(gray):
+    detector = _face_cascade if _range_cascade.empty() else _range_cascade
+    return detector.detectMultiScale(cv2.equalizeHist(gray), scaleFactor=1.09,
+                                     minNeighbors=4, minSize=(20, 20))
+
+
 _thread = None
 _stop_event = threading.Event()
 _lock = threading.Lock()
@@ -392,12 +405,15 @@ _person_present = False
 camera_available = True
 
 
-def _detect_person(frame):
+def _detect_person(frame, faces_only=False):
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
     faces = _face_cascade.detectMultiScale(gray, scaleFactor=1.2, minNeighbors=5, minSize=(60, 60))
     if len(faces) > 0:
         return True
+
+    if faces_only:
+        return False
 
     # HOG is heavier, only fall back to it if no face was found (e.g.
     # visitor standing farther back / face angled away).
@@ -406,60 +422,191 @@ def _detect_person(frame):
     return len(boxes) > 0
 
 
-def _run_loop():
-    global _person_present, camera_available
-    cap = cv2.VideoCapture(CAMERA_INDEX)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
+from face_track import FaceTrack
 
-    if not cap.isOpened():
-        print("[person_detector] Could not open webcam.")
-        camera_available = False
-        return
+_face_state = (None, False, 0.0)
+_view = (None, None, 0.0)
 
-    camera_available = True
-    frame_count = 0
-    hit_streak = 0
-    miss_streak = 0
 
-    print("[person_detector] Watching for visitors...")
-    try:
-        while not _stop_event.is_set():
-            ok, frame = cap.read()
-            if not ok:
-                time.sleep(0.1)
-                continue
+def face_position():
+    """Normalized (x, y) of this visitor in the latest frame, or None."""
+    with _lock:
+        session, position, expires = _view
+        if session is not _face_state[0] or _stop_event.is_set() or time.monotonic() >= expires:
+            return None
+        return position
 
-            frame_count += 1
-            if frame_count % DETECT_EVERY_N_FRAMES != 0:
-                continue
 
-            found = _detect_person(frame)
+def face_in_view():
+    return face_position() is not None
 
-            if found:
-                hit_streak += 1
-                miss_streak = 0
+
+def same_session(session):
+    return session is not None and face_state()[0] is session
+
+
+def face_state():
+    # The LCD and audio threads must see expiry even if cap.read() stalls.
+    with _lock:
+        session, visible, deadline = _face_state
+        if time.monotonic() >= deadline or _stop_event.is_set():
+            return None, False
+        return session, visible
+
+
+def _watch(cap, path, faces_only, neural=None, track=None):
+    global _person_present, camera_available, _face_state, _view
+    frame_count = hit_streak = miss_streak = 0
+    zone = None
+    captured = None
+    if track is None:
+        track = FaceTrack()
+    while not _stop_event.is_set():
+        # A slow recovery pass can leave one old frame queued in V4L2.
+        # Discard it without decoding before timestamping the next sighting.
+        if neural is not None and captured is not None and time.monotonic() - captured >= .5:
+            if not cap.grab():
+                raise OSError(f"Lost video stream on {path}")
+        ok, frame = cap.read()
+        if not ok or frame is None or not frame.size:
+            raise OSError(f"Lost video stream on {path}")
+        if not camera_available:
+            camera_available = True
+            print(f"[person_detector] Watching {path} for visitors.", flush=True)
+
+        frame_count += 1
+        # Neural inference already takes longer than one camera frame. With
+        # a one-frame V4L2 buffer, read the latest image on every iteration.
+        if neural is None and frame_count % DETECT_EVERY_N_FRAMES != 0:
+            continue
+
+        if faces_only:
+            captured = time.monotonic()
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            if neural is None:
+                boxes = visitor_faces(gray)
+            elif hasattr(neural, "yolo"):
+                tracking = track.session is not None
+                matches = None
+                face_width = 0
+                if track.model is not None and captured < track.last_seen + track.GRACE:
+                    matches = lambda candidates: track.match(gray, candidates) is not None
+                    if not tracking or track.position is not None:
+                        face_width = track.box[2]
+                boxes = neural.detect(frame, tracking=tracking, matches=matches, face_width=face_width)
             else:
-                miss_streak += 1
-                hit_streak = 0
-
+                boxes = neural.detect(frame)
+            track.update(gray, boxes, time.monotonic(), captured=captured)
             with _lock:
-                if hit_streak >= PRESENCE_CONFIRM_FRAMES and not _person_present:
-                    _person_present = True
-                    print("[person_detector] Person detected.")
-                elif miss_streak >= ABSENCE_CONFIRM_FRAMES and _person_present:
+                if _face_state[0] is None and track.session is not None:
+                    print(f"[face] Confirmed {track.box[2]}px face in {gray.shape[1]}px frame.", flush=True)
+                if _face_state[0] is not None and track.session is None:
+                    print("[face] Visitor left. Session cleared.", flush=True)
+                deadline = track.last_seen + track.GRACE if track.session else 0.0
+                _face_state = (track.session, track.visible, deadline)
+                _view = (track.session, track.position, deadline)
+                if track.position is not None:
+                    x, y = track.position
+                    current = ("top", "middle", "bottom")[int(y*3)] + "-" + ("left", "center", "right")[int(x*3)]
+                    if current != zone:
+                        print(f"[face] Visitor in view: {current}", flush=True)
+                    zone = current
+                elif zone is not None:
+                    print("[face] Awaiting visitor match.", flush=True)
+                    zone = None
+                _person_present = track.session is not None
+            if neural is not None and (track.session is not None or track.model is None):
+                # Allow speech and rendering some CPU time between updates.
+                # Run the first three confirmation frames back to back.
+                period = .2 if track.session is not None else .35
+                remaining = captured + period - time.monotonic()
+                if remaining > 0:
+                    _stop_event.wait(remaining)
+            continue
+
+        found = _detect_person(frame)
+
+        if found:
+            hit_streak += 1
+            miss_streak = 0
+        else:
+            miss_streak += 1
+            hit_streak = 0
+
+        with _lock:
+            if hit_streak >= PRESENCE_CONFIRM_FRAMES and not _person_present:
+                _person_present = True
+                print("[person_detector] Person detected.")
+            elif miss_streak >= ABSENCE_CONFIRM_FRAMES and _person_present:
+                _person_present = False
+                print("[person_detector] Person left the frame.")
+
+        _stop_event.wait(0.02)
+
+
+def _run_loop(camera_index, faces_only):
+    global camera_available, _person_present, _face_state, _view
+    # A resolver lets the USB camera return under a different /dev/video number.
+    resolve = callable(camera_index)
+    neural = None
+    track = FaceTrack()
+    if faces_only:
+        try:
+            from camera_faces import CameraFaces
+            print("[face] Loading YOLOv8n-Face and YuNet...", flush=True)
+            neural = CameraFaces()
+            print("[face] Full camera view enabled.", flush=True)
+        except Exception as exc:
+            print(f"[face] OpenCV detectors unavailable ({exc}). Trying MTCNN.", flush=True)
+            try:
+                from mtcnn_faces import CameraFaces as BackupFaces
+                neural = BackupFaces()
+                print("[face] MTCNN backup ready.", flush=True)
+            except Exception as backup_error:
+                print(f"[face] MTCNN unavailable ({backup_error}). Using OpenCV cascade.", flush=True)
+    reported = False
+    while not _stop_event.is_set():
+        cap = None
+        camera_available = False
+        try:
+            path = camera_index() if resolve else camera_index
+            cap = cv2.VideoCapture(path, cv2.CAP_V4L2) if resolve else cv2.VideoCapture(path)
+            if not cap.isOpened():
+                raise OSError(f"Cannot open {path}")
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
+            _watch(cap, path, faces_only, neural, track)
+        except (OSError, RuntimeError, cv2.error) as exc:
+            if not resolve and not camera_available:
+                print(f"[person_detector] {exc}", flush=True)
+                return
+            if not reported or camera_available:
+                retry = " Retrying in 2 seconds."
+                print(f"[person_detector] {exc}.{retry}", flush=True)
+                reported = True
+        finally:
+            camera_available = False
+            with _lock:
+                _view = (None, None, 0.0)
+                if not faces_only or _stop_event.is_set():
                     _person_present = False
-                    print("[person_detector] Person left the frame.")
+                    _face_state = (None, False, 0.0)
+            if cap is not None:
+                cap.release()
+        if _stop_event.wait(2.0):
+            break
 
-            time.sleep(0.02)
-    finally:
-        cap.release()
 
-
-def start():
-    global _thread
+def start(camera_index=CAMERA_INDEX, faces_only=False):
+    global _thread, _person_present
+    if _thread and _thread.is_alive():
+        return
+    if faces_only and _face_cascade.empty():
+        raise RuntimeError("OpenCV face model could not load")
+    _person_present = False
     _stop_event.clear()
-    _thread = threading.Thread(target=_run_loop, daemon=True)
+    _thread = threading.Thread(target=_run_loop, args=(camera_index, faces_only), daemon=True)
     _thread.start()
 
 
@@ -471,6 +618,8 @@ def stop():
 
 def is_person_present():
     with _lock:
+        if _face_state[0] is not None:
+            return time.monotonic() < _face_state[2] and not _stop_event.is_set()
         return _person_present
 
 

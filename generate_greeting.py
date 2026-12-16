@@ -18,7 +18,6 @@ more energetic than dot-heavy text.
 """
 
 import os
-from tts_utils import speak_to_file, list_voices
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -37,6 +36,7 @@ RATE = 165         # 165 = Piper's natural pace; lower = slower, higher = faster
 
 
 def generate():
+    from tts_utils import speak_to_file, list_voices
     print("Available voices (pick one and set VOICE above if you want a different sound):")
     list_voices()
     speak_to_file(GREETING_TEXT, OUTPUT_FILE, voice=VOICE, rate=RATE)
